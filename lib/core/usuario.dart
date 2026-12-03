@@ -1,4 +1,5 @@
 class Usuario {
+  final int id;
   final String nome;
   final String email;
 
@@ -6,12 +7,8 @@ class Usuario {
   final Set<int> favoritos = {}; // ids dos livros favoritados
   final Set<int> curtidas = {}; // ids dos comentários curtidos
 
-  Usuario(this.nome, this.email);
+  Usuario(this.id, this.nome, this.email);
 }
-
-// Comentários novos são públicos (todo mundo vê), por isso ficam fora do Usuario.
-// Chave = id do livro; valor = lista de comentários feitos no app.
-final Map<int, List<Map<String, dynamic>>> comentariosNovos = {};
 
 // Se o id está no conjunto, remove; se não está, adiciona.
 void alternar(Set<int> conjunto, int id) {

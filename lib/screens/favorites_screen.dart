@@ -1,19 +1,17 @@
-import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:book_space/components/app_bottom_nav.dart';
 import 'package:book_space/components/book_card.dart';
 import 'package:book_space/components/home_header.dart';
-
 import 'package:book_space/core/app_colors.dart';
 import 'package:book_space/core/autenticador.dart';
 import 'package:book_space/core/usuario.dart';
-
 import 'package:book_space/screens/book_detail_screen.dart';
+import 'package:book_space/services/likes_service.dart';
 
-/// Mostra os livros favoritados pelo usuário logado.
+/// Mostra os livros favoritados pelo usuário logado (vindos do backend).
 class FavoritesScreen extends StatefulWidget {
   const FavoritesScreen({super.key});
 
@@ -22,51 +20,84 @@ class FavoritesScreen extends StatefulWidget {
 }
 
 class _FavoritesScreenState extends State<FavoritesScreen> {
-  // Usuário atualmente logado.
   Usuario? usuario;
 
-  // Lista de todos os livros carregados do JSON.
-  List<Map<String, dynamic>> books = [];
+  final List<Map<String, dynamic>> books = [];
+  int? proximoCursor; // null = não há mais favoritos para carregar
 
-  // Controla o carregamento da tela.
   bool isLoading = true;
-
-  // Guarda uma possível mensagem de erro.
+  bool isLoadingMore = false;
   String? errorMessage;
 
-  // Controla se o campo de busca está aberto.
   bool isSearching = false;
-
-  // Guarda o texto digitado na lupa.
   String searchText = '';
+
+  final ScrollController scrollController = ScrollController();
+  Timer? debounce;
+  int requestId = 0;
+
+  bool get temMais => proximoCursor != null;
 
   @override
   void initState() {
     super.initState();
-    loadBooks();
+    scrollController.addListener(onScroll);
+    iniciar();
   }
 
-  /// Carrega os livros e recupera o usuário logado.
-  Future<void> loadBooks() async {
-    try {
-      final text = await rootBundle.loadString('resources/jsons/books.json');
+  @override
+  void dispose() {
+    debounce?.cancel();
+    scrollController.dispose();
+    super.dispose();
+  }
 
-      final List<dynamic> data = jsonDecode(text);
+  Future<void> iniciar() async {
+    final u = await Autenticador.recuperarUsuario();
+    if (!mounted) return;
+    setState(() => usuario = u);
+    await recarregar();
+  }
 
-      final u = await Autenticador.recuperarUsuario();
+  // ---------- CARREGAMENTO ----------
 
-      if (!mounted) return;
+  /// Zera a lista e busca a PRIMEIRA página de favoritos.
+  Future<void> recarregar() async {
+    final id = ++requestId;
 
+    if (usuario == null) {
       setState(() {
-        books = data.cast<Map<String, dynamic>>();
-        usuario = u;
+        books.clear();
+        proximoCursor = null;
         isLoading = false;
       });
+      return;
+    }
+
+    setState(() {
+      isLoading = true;
+      isLoadingMore = false;
+      errorMessage = null;
+      books.clear();
+      proximoCursor = null;
+    });
+
+    try {
+      final pagina = await LikesService.favoritos(
+        usuario!.id,
+        busca: searchText,
+      );
+      if (!mounted || id != requestId) return;
+
+      setState(() {
+        books.addAll(pagina.itens);
+        proximoCursor = pagina.proximoCursor;
+        isLoading = false;
+      });
+      preencherTela();
     } catch (e) {
       debugPrint('Erro ao carregar favoritos: $e');
-
-      if (!mounted) return;
-
+      if (!mounted || id != requestId) return;
       setState(() {
         errorMessage = e.toString();
         isLoading = false;
@@ -74,115 +105,111 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     }
   }
 
-  /// Exibe uma mensagem na parte inferior da tela.
+  /// Busca a PRÓXIMA página usando o cursor.
+  Future<void> carregarMais() async {
+    if (isLoading || isLoadingMore || !temMais || usuario == null) return;
+
+    final id = requestId;
+    setState(() => isLoadingMore = true);
+
+    try {
+      final pagina = await LikesService.favoritos(
+        usuario!.id,
+        cursor: proximoCursor,
+        busca: searchText,
+      );
+      if (!mounted || id != requestId) return;
+
+      setState(() {
+        books.addAll(pagina.itens);
+        proximoCursor = pagina.proximoCursor;
+        isLoadingMore = false;
+      });
+      preencherTela();
+    } catch (e) {
+      debugPrint('Erro ao carregar mais favoritos: $e');
+      if (!mounted || id != requestId) return;
+      setState(() => isLoadingMore = false);
+      aviso('Não foi possível carregar mais favoritos.');
+    }
+  }
+
+  void onScroll() {
+    final pos = scrollController.position;
+    if (pos.pixels >= pos.maxScrollExtent - 300) {
+      carregarMais();
+    }
+  }
+
+  /// Se a página não encher a tela, não há rolagem para disparar o
+  /// carregamento: pedimos mais até encher.
+  void preencherTela() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !scrollController.hasClients) return;
+      if (scrollController.position.maxScrollExtent <= 0) {
+        carregarMais();
+      }
+    });
+  }
+
+  // ---------- USUÁRIO ----------
+
   void aviso(String mensagem) {
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(mensagem)));
   }
 
-  /// Abre o login ou encerra a sessão, conforme o estado atual.
-  ///
-  /// Esta implementação utiliza os métodos já usados no projeto.
   Future<void> onLoginTap() async {
-    try {
-      if (usuario == null) {
-        await Autenticador.login();
-
-        final u = await Autenticador.recuperarUsuario();
-
-        if (!mounted) return;
-
-        setState(() {
-          usuario = u;
-        });
-
-        if (u != null) {
-          aviso('Login realizado com sucesso!');
-        }
-      } else {
-        await Autenticador.logout();
-
-        if (!mounted) return;
-
-        setState(() {
-          usuario = null;
-        });
-
-        aviso('Você saiu da sua conta.');
-      }
-    } catch (e) {
-      debugPrint('Erro na autenticação: $e');
-      if (mounted) {
-        aviso('Não foi possível realizar a operação.');
-      }
+    if (usuario == null) {
+      final u = await Autenticador.login();
+      if (!mounted) return;
+      setState(() => usuario = u);
+      aviso('Olá, ${u!.nome}!');
+    } else {
+      await Autenticador.logout();
+      if (!mounted) return;
+      setState(() => usuario = null);
+      aviso('Você saiu da sua conta.');
     }
+    await recarregar();
   }
 
-  /// Volta para a primeira tela da navegação, normalmente a Home.
   void irParaInicio() {
     Navigator.popUntil(context, (route) => route.isFirst);
   }
+
+  // ---------- TELA ----------
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.third,
-
-      // Header reutilizado: logo, busca e login.
       appBar: HomeHeader(
         isSearching: isSearching,
-
-        // Abre a busca.
-        onSearchTap: () {
-          setState(() {
-            isSearching = true;
-          });
-        },
-
-        // Fecha a busca e limpa o texto.
+        onSearchTap: () => setState(() => isSearching = true),
         onSearchClose: () {
           setState(() {
             isSearching = false;
             searchText = '';
           });
+          recarregar();
         },
-
-        // Atualiza o texto digitado na busca.
+        // Espera 400 ms sem digitar antes de ir ao servidor
         onSearchChanged: (value) {
-          setState(() {
-            searchText = value;
-          });
+          searchText = value;
+          debounce?.cancel();
+          debounce = Timer(const Duration(milliseconds: 400), recarregar);
         },
-
-        // Usuário exibido pelo Header.
         usuario: usuario,
-
-        // Login/logout.
         onLoginTap: onLoginTap,
       ),
-
-      // Conteúdo principal da página.
       body: buildContent(),
-
-      // Menu inferior reutilizado.
       bottomNavigationBar: AppBottomNav(
-        currentIndex: 2, // Favoritos está selecionado.
+        currentIndex: 2,
         onTap: (index) {
-          if (index == 0) {
-            // Início: retorna à primeira rota.
+          if (index == 0 || index == 1) {
             irParaInicio();
-          } else if (index == 1) {
-            // Busca: retorna à Home e abre a busca
-            // na própria tela de favoritos.
-            //
-            // Para abrir a busca da Home automaticamente,
-            // será necessário compartilhar o estado de navegação.
-            irParaInicio();
-          } else if (index == 2) {
-            // Já estamos na tela de favoritos.
           } else if (index == 3) {
-            // Perfil: substitua por sua tela de perfil
-            // quando ela estiver implementada.
             aviso('Tela de perfil em breve!');
           }
         },
@@ -190,95 +217,94 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     );
   }
 
-  /// Monta o conteúdo da página de favoritos.
   Widget buildContent() {
-    // Enquanto os livros estão sendo carregados.
     if (isLoading) {
       return const Center(
         child: CircularProgressIndicator(color: AppColors.primary),
       );
     }
 
-    // Se ocorreu um erro no carregamento.
     if (errorMessage != null) {
-      return Center(
-        child: Text(
-          'Não foi possível carregar os favoritos.\n$errorMessage',
-          textAlign: TextAlign.center,
-        ),
-      );
-    }
-
-    // Filtra os livros favoritados e aplica a busca.
-    final favorites = books.where((book) {
-      // Verifica se o livro está na lista de favoritos do usuário.
-      final isFavorite = usuario?.favoritos.contains(book['id']) ?? false;
-
-      if (!isFavorite) return false;
-
-      // Se não existe texto de busca, mostra todos os favoritos.
-      final query = searchText.trim().toLowerCase();
-
-      if (query.isEmpty) return true;
-
-      // Pesquisa pelo título, autor ou gênero.
-      final title = (book['titulo'] ?? '').toString().toLowerCase();
-
-      final author = (book['autor'] ?? '').toString().toLowerCase();
-
-      final genre = (book['genero'] ?? '').toString().toLowerCase();
-
-      return title.contains(query) ||
-          author.contains(query) ||
-          genre.contains(query);
-    }).toList();
-
-    // Mensagem quando não há favoritos ou nenhum resultado.
-    if (favorites.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
-          child: Text(
-            searchText.trim().isNotEmpty
-                ? 'Nenhum favorito encontrado para "$searchText".'
-                : 'Você ainda não favoritou nenhum livro.\n'
-                      'Toque no coração dentro de um livro para salvá-lo aqui.',
-            textAlign: TextAlign.center,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Não foi possível carregar os favoritos.\n'
+                'Confira se o backend está no ar.',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                onPressed: recarregar,
+                child: const Text('Tentar de novo'),
+              ),
+            ],
           ),
         ),
       );
     }
 
-    // Exibe os livros em uma grade de duas colunas.
-    return GridView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: favorites.length,
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        crossAxisSpacing: 12,
-        mainAxisSpacing: 12,
-        childAspectRatio: 0.65,
-      ),
-      itemBuilder: (context, index) {
-        final book = favorites[index];
+    if (books.isEmpty) {
+      final mensagem = usuario == null
+          ? 'Faça login para ver seus favoritos.'
+          : searchText.trim().isNotEmpty
+          ? 'Nenhum favorito encontrado para "$searchText".'
+          : 'Você ainda não favoritou nenhum livro.\n'
+                'Toque no coração dentro de um livro para salvá-lo aqui.';
 
-        return BookCard(
-          book: book,
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(mensagem, textAlign: TextAlign.center),
+        ),
+      );
+    }
 
-          // Abre os detalhes do livro selecionado.
-          onTap: () {
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => BookDetailScreen(bookId: book['id']),
+    return CustomScrollView(
+      controller: scrollController,
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.all(16),
+          sliver: SliverGrid(
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              crossAxisSpacing: 12,
+              mainAxisSpacing: 12,
+              childAspectRatio: 0.65,
+            ),
+            delegate: SliverChildBuilderDelegate((context, index) {
+              final book = books[index];
+
+              return BookCard(
+                book: book,
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => BookDetailScreen(bookId: book['id']),
+                    ),
+                  ).then((_) {
+                    // Ao voltar, o livro pode ter sido desfavoritado
+                    recarregar();
+                  });
+                },
+              );
+            }, childCount: books.length),
+          ),
+        ),
+        if (isLoadingMore)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.only(bottom: 24),
+              child: Center(
+                child: CircularProgressIndicator(color: AppColors.primary),
               ),
-            ).then((_) {
-              // Atualiza os favoritos ao retornar dos detalhes.
-              loadBooks();
-            });
-          },
-        );
-      },
+            ),
+          ),
+      ],
     );
   }
 }

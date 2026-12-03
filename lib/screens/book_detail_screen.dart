@@ -1,23 +1,21 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
+import 'package:book_space/components/app_bottom_nav.dart';
 import 'package:book_space/components/home_header.dart';
 import 'package:book_space/core/app_colors.dart';
 import 'package:book_space/core/autenticador.dart';
 import 'package:book_space/core/usuario.dart';
-import 'package:book_space/components/app_bottom_nav.dart';
 import 'package:book_space/screens/favorites_screen.dart';
-
-/// Guarda os comentários adicionados durante a execução do aplicativo.
-/// Eles ficam em memória e não são persistidos ao fechar o app.
-final Map<int, List<Map<String, dynamic>>> comentariosNovos = {};
+import 'package:book_space/services/comentarios_service.dart';
+import 'package:book_space/services/likes_service.dart';
+import 'package:book_space/services/livros_service.dart';
 
 /// Tela de detalhes do livro.
 ///
-/// Recebe o ID do livro e busca as informações completas
-/// no arquivo resources/jsons/detalhes_books.json.
+/// Recebe o ID do livro e busca tudo no backend:
+/// - dados do livro: serviço livros
+/// - comentários (com cursor): serviço comentarios
+/// - favoritos e curtidas: serviço likes
 class BookDetailScreen extends StatefulWidget {
   final int bookId;
 
@@ -34,6 +32,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
   bool isLoading = true;
   String? errorMessage;
+
+  // Comentários vindos do backend, aos poucos (lazy loading com cursor)
+  final List<Map<String, dynamic>> comentarios = [];
+  int? proximoCursorComentarios; // null = não há mais comentários
+  int totalComentarios = 0;
+  bool carregandoComentarios = false;
+  bool enviandoComentario = false;
 
   // Usuário autenticado. Null significa que ninguém está logado.
   Usuario? usuario;
@@ -56,7 +61,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
   @override
   void dispose() {
-    // Libera os recursos utilizados pelo campo de comentários.
     commentController.dispose();
     super.dispose();
   }
@@ -77,12 +81,10 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   /// Permite entrar ou sair da conta pelo ícone do HomeHeader.
   Future<void> onLoginTap() async {
     if (usuario == null) {
-      // Se não há usuário, inicia o login.
       final u = await Autenticador.login();
 
       if (!mounted) return;
 
-      // Se o login não retornou usuário, não altera o estado.
       if (u == null) return;
 
       setState(() {
@@ -91,7 +93,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
       aviso('Olá, ${u.nome}!');
     } else {
-      // Se já existe usuário, encerra a sessão.
       await Autenticador.logout();
 
       if (!mounted) return;
@@ -126,9 +127,6 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   // ---------- FAVORITOS E CURTIDAS ----------
 
   /// Adiciona ou remove um ID de uma coleção.
-  ///
-  /// Funciona com coleções que oferecem contains, add e remove,
-  /// como List e Set.
   void alternar(dynamic colecao, int id) {
     if (colecao.contains(id)) {
       colecao.remove(id);
@@ -137,85 +135,114 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
     }
   }
 
-  /// Adiciona ou remove o livro dos favoritos.
-  void onFavoriteTap() {
+  /// Favorita/desfavorita. O coração muda na hora e, se o servidor
+  /// falhar, a mudança é desfeita.
+  Future<void> onFavoriteTap() async {
     if (!podeInteragir()) return;
 
-    setState(() {
-      alternar(usuario!.favoritos, widget.bookId);
-    });
+    final u = usuario!;
+    final id = widget.bookId;
+    final eraFavorito = u.favoritos.contains(id);
+
+    setState(() => alternar(u.favoritos, id));
+
+    try {
+      if (eraFavorito) {
+        await LikesService.desfavoritar(u.id, id);
+      } else {
+        await LikesService.favoritar(u.id, id);
+      }
+    } catch (e) {
+      debugPrint('Erro ao favoritar: $e');
+      if (!mounted) return;
+      setState(() => alternar(u.favoritos, id)); // desfaz
+      aviso('Não foi possível atualizar os favoritos.');
+    }
   }
 
-  /// Adiciona ou remove uma curtida de um comentário.
-  void onLikeTap(int commentId) {
+  /// Curte/descurte um comentário e mostra o total que veio do servidor.
+  Future<void> onLikeTap(int commentId) async {
     if (!podeInteragir()) return;
 
-    setState(() {
-      alternar(usuario!.curtidas, commentId);
-    });
+    final u = usuario!;
+    final jaCurtiu = u.curtidas.contains(commentId);
+
+    try {
+      final total = jaCurtiu
+          ? await LikesService.descurtir(u.id, commentId)
+          : await LikesService.curtir(u.id, commentId);
+
+      if (!mounted) return;
+
+      setState(() {
+        if (jaCurtiu) {
+          u.curtidas.remove(commentId);
+        } else {
+          u.curtidas.add(commentId);
+        }
+
+        // Atualiza o contador do comentário na lista
+        for (final c in comentarios) {
+          if (c['id_comentario'] == commentId) c['curtidas'] = total;
+        }
+      });
+    } catch (e) {
+      debugPrint('Erro ao curtir: $e');
+      if (!mounted) return;
+      aviso('Não foi possível curtir o comentário.');
+    }
   }
 
   // ---------- COMENTÁRIOS ----------
 
-  /// Publica um comentário local para o livro atual.
-  void onSendComment() {
+  /// Publica o comentário no backend e o coloca no topo da lista.
+  Future<void> onSendComment() async {
     final text = commentController.text.trim();
 
-    // Não publica comentários vazios ou sem login.
-    if (text.isEmpty || !podeInteragir()) return;
+    if (text.isEmpty || !podeInteragir() || enviandoComentario) return;
 
-    setState(() {
-      comentariosNovos.putIfAbsent(widget.bookId, () => []).insert(0, {
-        'id_comentario': DateTime.now().millisecondsSinceEpoch,
-        'usuario': {
-          'nome': usuario!.nome,
-          'avatar_url':
-              'https://ui-avatars.com/api/?name='
-              '${Uri.encodeComponent(usuario!.nome)}'
-              '&background=random&color=fff',
-        },
-        'nota': 0,
-        'data_publicacao': DateTime.now().toUtc().toIso8601String(),
-        'texto': text,
-        'curtidas': 0,
-      });
-    });
+    setState(() => enviandoComentario = true);
 
-    // Limpa o campo e fecha o teclado.
-    commentController.clear();
-    FocusScope.of(context).unfocus();
-  }
-
-  // ---------- CARREGAMENTO DO LIVRO ----------
-
-  /// Lê o JSON e localiza o livro pelo ID recebido na tela.
-  Future<void> loadBook() async {
     try {
-      final text = await rootBundle.loadString(
-        'resources/jsons/detalhes_books.json',
+      final salvo = await ComentariosService.publicar(
+        widget.bookId,
+        usuarioId: usuario!.id,
+        texto: text,
       );
-
-      final List<dynamic> data = jsonDecode(text);
-
-      final found = data
-          .cast<Map<String, dynamic>>()
-          .where((b) => b['id'] == widget.bookId)
-          .toList();
 
       if (!mounted) return;
 
-      if (found.isEmpty) {
-        setState(() {
-          errorMessage = 'Livro não encontrado (id ${widget.bookId}).';
-          isLoading = false;
-        });
-        return;
-      }
+      commentController.clear();
+      FocusScope.of(context).unfocus();
 
       setState(() {
-        book = found.first;
+        comentarios.insert(0, salvo);
+        totalComentarios++;
+        enviandoComentario = false;
+      });
+    } catch (e) {
+      debugPrint('Erro ao publicar: $e');
+      if (!mounted) return;
+      setState(() => enviandoComentario = false);
+      aviso('Não foi possível publicar o comentário.');
+    }
+  }
+
+  // ---------- CARREGAMENTO ----------
+
+  /// Busca o livro no backend e, em seguida, a primeira página de comentários.
+  Future<void> loadBook() async {
+    try {
+      final livro = await LivrosService.detalhes(widget.bookId);
+
+      if (!mounted) return;
+
+      setState(() {
+        book = livro;
         isLoading = false;
       });
+
+      carregarComentarios();
     } catch (e) {
       debugPrint('Erro ao carregar detalhes: $e');
 
@@ -225,6 +252,38 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
         errorMessage = e.toString();
         isLoading = false;
       });
+    }
+  }
+
+  /// Busca a próxima página de comentários (a primeira se ainda não há nenhuma).
+  Future<void> carregarComentarios() async {
+    if (carregandoComentarios) return;
+    setState(() => carregandoComentarios = true);
+
+    try {
+      final primeira = comentarios.isEmpty;
+
+      final pagina = await ComentariosService.listar(
+        widget.bookId,
+        cursor: primeira ? null : proximoCursorComentarios,
+      );
+      final total = primeira
+          ? await ComentariosService.total(widget.bookId)
+          : totalComentarios;
+
+      if (!mounted) return;
+
+      setState(() {
+        comentarios.addAll(pagina.itens);
+        proximoCursorComentarios = pagina.proximoCursor;
+        totalComentarios = total;
+        carregandoComentarios = false;
+      });
+    } catch (e) {
+      debugPrint('Erro ao carregar comentários: $e');
+      if (!mounted) return;
+      setState(() => carregandoComentarios = false);
+      aviso('Não foi possível carregar os comentários.');
     }
   }
 
@@ -274,14 +333,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
       appBar: HomeHeader(
         isSearching: isSearching,
 
-        // Abre o campo de busca.
         onSearchTap: () {
           setState(() {
             isSearching = true;
           });
         },
 
-        // Fecha a busca e limpa o texto.
         onSearchClose: () {
           setState(() {
             isSearching = false;
@@ -289,14 +346,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           });
         },
 
-        // Guarda o texto digitado na busca.
         onSearchChanged: (text) {
           setState(() {
             searchText = text;
           });
         },
 
-        // Mantém o estado de autenticação atualizado.
         usuario: usuario,
         onLoginTap: onLoginTap,
       ),
@@ -311,7 +366,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           Expanded(child: buildContent()),
         ],
       ),
-      //Menu inferior de navegação
+
+      // Menu inferior de navegação
       bottomNavigationBar: AppBottomNav(
         currentIndex: 0,
         onTap: (index) {
@@ -326,13 +382,13 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
               aviso('Faça login para ver seus favoritos');
               return;
             }
-            //abre a tela de favoritos
+            // Abre a tela de favoritos
             Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const FavoritesScreen()),
             );
           } else if (index == 3) {
-            //Botão de perfil
+            // Botão de perfil
             if (usuario == null) {
               aviso('Faça login para acessar seu perfil');
               return;
@@ -380,7 +436,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
   // ---------- CONTEÚDO DA TELA ----------
 
   Widget buildContent() {
-    // Enquanto o JSON está sendo carregado.
+    // Enquanto o livro está sendo carregado.
     if (isLoading) {
       return const Center(
         child: CircularProgressIndicator(color: AppColors.primary),
@@ -406,17 +462,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
     final rating = (b['avaliacao_media'] as num).toDouble();
 
-    final stats = b['estatisticas_rapidas'] as Map<String, dynamic>;
-
-    final tech = b['detalhes_tecnicos'] as Map<String, dynamic>;
-
     final tags = (b['tags'] as List<dynamic>).cast<String>();
-
-    // Os comentários novos aparecem antes dos comentários do JSON.
-    final List<Map<String, dynamic>> comments = [
-      ...(comentariosNovos[widget.bookId] ?? <Map<String, dynamic>>[]),
-      ...(b['comentarios'] as List<dynamic>).cast<Map<String, dynamic>>(),
-    ];
 
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
@@ -498,7 +544,7 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
                     Text(
                       '${b['ano_publicacao']} • '
-                      '${stats['paginas']} páginas',
+                      '${b['paginas']} páginas',
                       style: const TextStyle(
                         fontSize: 12,
                         color: AppColors.secondary,
@@ -571,12 +617,12 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           infoRow('Autor', b['autor']),
           infoRow('Categoria', b['genero']),
           infoRow('Ano de publicação', '${b['ano_publicacao']}'),
-          infoRow('Páginas', '${stats['paginas']}'),
-          infoRow('Tempo de leitura', '${stats['tempo_leitura_estimado']}'),
-          infoRow('Editora', '${tech['editora']}'),
-          infoRow('Idioma', '${tech['idioma']}'),
-          infoRow('ISBN-13', '${tech['isbn_13']}'),
-          infoRow('Formato', '${tech['formato']}'),
+          infoRow('Páginas', '${b['paginas']}'),
+          infoRow('Tempo de leitura', '${b['tempo_leitura']}'),
+          infoRow('Editora', '${b['editora']}'),
+          infoRow('Idioma', '${b['idioma']}'),
+          infoRow('ISBN-13', '${b['isbn_13']}'),
+          infoRow('Formato', '${b['formato']}'),
 
           // 6. Avaliação média.
           const SizedBox(height: 24),
@@ -597,11 +643,27 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
           // 7. Lista de comentários.
           const SizedBox(height: 24),
 
-          sectionTitle('Comentários (${comments.length})'),
+          sectionTitle('Comentários ($totalComentarios)'),
 
           buildCommentBox(),
 
-          ...comments.map(buildComment),
+          ...comentarios.map(buildComment),
+
+          // Lazy loading: botão para trazer a próxima página
+          if (carregandoComentarios)
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Center(
+                child: CircularProgressIndicator(color: AppColors.primary),
+              ),
+            )
+          else if (proximoCursorComentarios != null)
+            Center(
+              child: TextButton(
+                onPressed: carregarComentarios,
+                child: const Text('Ver mais comentários'),
+              ),
+            ),
         ],
       ),
     );
@@ -714,7 +776,8 @@ class _BookDetailScreenState extends State<BookDetailScreen> {
 
     final liked = usuario?.curtidas.contains(commentId) ?? false;
 
-    final totalLikes = (c['curtidas'] as int) + (liked ? 1 : 0);
+    // O total já vem do servidor, incluindo a curtida da usuária.
+    final totalLikes = c['curtidas'] as int;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
