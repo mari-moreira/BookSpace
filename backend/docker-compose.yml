@@ -1,0 +1,73 @@
+name: bookspace
+
+services:
+  livros:
+    build: ./livros
+    container_name: livros
+    hostname: livros
+    restart: always
+    depends_on:
+      banco:
+        condition: service_healthy
+    environment:
+      - "ConnectionStrings__Banco=Server=banco;Port=3306;Database=bookspace;User=root;Password=admin"
+      - "URL_ARQUIVOS=http://localhost:5005"
+    ports:
+      - "5001:5000"
+
+  banco:
+    image: mysql:8.4
+    container_name: banco
+    hostname: banco
+    restart: always
+    ports:
+      - "5004:3306"
+    volumes:
+      - ./dados:/var/lib/mysql
+      - ./banco/init.sql:/docker-entrypoint-initdb.d/init.sql
+    environment:
+      - MYSQL_ROOT_PASSWORD=admin
+      - MYSQL_DATABASE=bookspace
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-padmin"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  arquivos:
+    build: ./dockerfiles/nginx
+    container_name: arquivos
+    hostname: arquivos
+    restart: always
+    volumes:
+      - ./imagens:/usr/share/nginx/html
+    ports:
+      - "5005:80"
+
+  comentarios:
+    build: ./comentarios
+    container_name: comentarios
+    hostname: comentarios
+    restart: always
+    depends_on:
+      banco:
+        condition: service_healthy
+    environment:
+      - "ConnectionStrings__Banco=Server=banco;Port=3306;Database=bookspace;User=root;Password=admin"
+      - "URL_ARQUIVOS=http://localhost:5005"
+    ports:
+      - "5002:5000"
+
+  likes:
+    build: ./likes
+    container_name: likes
+    hostname: likes
+    restart: always
+    depends_on:
+      banco:
+        condition: service_healthy
+    environment:
+      - "ConnectionStrings__Banco=Server=banco;Port=3306;Database=bookspace;User=root;Password=admin"
+      - "URL_ARQUIVOS=http://localhost:5005"
+    ports:
+      - "5003:5000"
